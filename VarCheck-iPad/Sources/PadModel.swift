@@ -170,6 +170,7 @@ final class PadModel: ObservableObject {
         for i in camStats.indices where camStats[i].live && everLive.insert(i).inserted && !isLive && !everLive.contains(active) && !settings.cams[i].varOnly { cut(i) }
         if settings.cams.indices.contains(active), settings.cams[active].varOnly,
            let o = camStats.indices.first(where: { camStats[$0].live && settings.cams[$0].isSet && !settings.cams[$0].varOnly }) { cut(o) }
+        if rebuildLater, let r = replay, !r.playing { rebuildLater = false; rebuildKeep() }
         let sec = Int(Date().timeIntervalSince1970)
         if sec != boardSecond, settings.showClock || !settings.showScore { refreshScore() }
         boardSecond = sec
@@ -383,6 +384,72 @@ final class PadModel: ObservableObject {
     /// Góc đang xem trong VAR.
     @Published var varCam = 0
 
+    // MARK: VAR iPhone (hình gốc lưu trong iPhone)
+
+    /// Dải đoạn tải của góc đang xem (thước thời gian).
+    @Published private(set) var phoneStrip = [PhoneVarJob.PSeg]()
+    /// Đang xem hình iPad tự ghi thay vì hình gốc iPhone.
+    @Published private(set) var varFromPad = false
+    /// Vì sao chưa có VAR iPhone.
+    @Published private(set) var phoneWhy = ""
+    private var phoneFrames = [Int: [RecFrame]]()
+    private var phoneJob: PhoneVarJob?
+    private var rebuildLater = false
+    var hasPhoneVar: Bool { !(phoneFrames[varCam] ?? []).isEmpty }
+
+    /// Bắt đầu tải hình gốc của góc đang xem (đã tải rồi thì thôi).
+    private func startPhoneVar() {
+        phoneJob?.cancel()
+        phoneJob = nil
+        phoneStrip = []
+        phoneWhy = ""
+        let i = varCam
+        guard settings.cams[i].isIphone, let f = frozen[i], let a = f.frames.first, let b = f.frames.last else { return }
+        if phoneFrames[i] != nil { return }
+        let cam = engine.cameras[i]
+        guard let off = cam.clockShared.value, let lat = cam.latencyUs, !cam.hostNow.value.isEmpty else {
+            phoneWhy = "Chưa lấy được VAR iPhone — iPad chưa đo được giờ iPhone (Wi-Fi chậm / iPhone nóng). Ra Trực tiếp chờ ~30 s rồi bấm lại CHECK VAR"
+            return
+        }
+        let j = PhoneVarJob(index: i, host: cam.hostNow.value, pin: settings.cams[i].pin, clockOffUs: off, latencyUs: lat, fromUs: a.wallUs, toUs: b.wallUs)
+        j.onStrip = { [weak self] st in
+            guard let self, self.phoneJob === j else { return }
+            self.phoneStrip = st
+        }
+        j.onWhy = { [weak self] w in
+            guard let self, self.phoneJob === j else { return }
+            self.phoneWhy = w
+        }
+        j.onFrames = { [weak self] fr in
+            guard let self, self.phoneJob === j else { return }
+            self.phoneFrames[i] = fr
+            guard !self.varFromPad, self.varCam == i else { return }
+            if self.replay?.playing == true { self.rebuildLater = true } else { self.rebuildKeep() }
+        }
+        phoneJob = j
+        j.start()
+    }
+
+    /// Nút nguồn VAR: hình gốc iPhone ↔ hình iPad tự ghi.
+    func toggleVarSource() {
+        guard hasPhoneVar else {
+            message = phoneWhy.isEmpty ? "Chưa lấy được VAR iPhone — đang tải hoặc iPhone chưa sẵn sàng" : phoneWhy
+            return
+        }
+        varFromPad.toggle()
+        Log.write("VAR", "xem hình \(varFromPad ? "iPad ghi" : "iPhone ghi")")
+        rebuildKeep()
+    }
+
+    private func rebuildKeep() { buildReplay(cursor: replay?.cursor, play: false) }
+
+    /// Đoạn để mở VAR của 1 góc: có hình iPhone thì ghép vào.
+    private func frames(for i: Int) -> [Int: Engine.Frozen] {
+        guard let f = frozen[i] else { return [:] }
+        guard !varFromPad, let p = phoneFrames[i], !p.isEmpty else { return [i: f] }
+        return [i: Engine.Frozen(frames: PhoneVarJob.merge(base: f.frames, phone: p), syncUs: f.syncUs)]
+    }
+
     func openVar(seconds: Int? = nil) {
         if let s = seconds { settings.varSeconds = s }
         let f = engine.freeze(windowUs: Int64(settings.varSeconds) * 1_000_000)
@@ -394,7 +461,10 @@ final class PadModel: ObservableObject {
         clockOffsetUs = Int64(Date().timeIntervalSince1970 * 1_000_000) - nowUs()
         snaps = Dictionary(uniqueKeysWithValues: f.keys.compactMap { i in tileViews[i].sink.snapshot().map { (i, $0) } })
         if f[varCam] == nil { varCam = f[active] != nil ? active : f.keys.sorted()[0] }
+        phoneFrames = [:]
+        varFromPad = false
         buildReplay(cursor: nil, play: false)
+        startPhoneVar()
         // Con trỏ ở lần đánh dấu mới nhất trong đoạn (không có thì lùi 5 giây từ cuối)
         if let r = replay {
             let m = marks.last { $0 >= r.startUs && $0 <= r.endUs + 2_000_000 }
@@ -407,13 +477,14 @@ final class PadModel: ObservableObject {
         guard i != varCam, frozen[i] != nil else { return }
         varCam = i
         buildReplay(cursor: replay?.cursor, play: replay?.playing ?? false)
+        startPhoneVar()
     }
 
     private func buildReplay(cursor: Int64?, play: Bool) {
         replay?.close()
         let v = VideoView()
         v.zoomable = true
-        let r = engine.openReplay([varCam], from: frozen, views: [v])
+        let r = engine.openReplay([varCam], from: frames(for: varCam), views: [v])
         replay = r
         guard let r else { message = "Không đọc được đoạn đã ghi."; return }
         r.speed = settings.varSpeed
@@ -427,6 +498,10 @@ final class PadModel: ObservableObject {
     }
 
     func closeVar() {
+        phoneJob?.cancel()
+        phoneJob = nil
+        phoneFrames = [:]
+        phoneStrip = []
         replay?.close()
         replay = nil
         frozen = [:]

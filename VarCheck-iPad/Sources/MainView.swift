@@ -61,6 +61,7 @@ struct MainView: View {
     @State private var showLive = false
     @State private var showSettings = false
     @State private var control: CamRef?
+    @State private var edit: CamRef?
 
     var body: some View {
         GeometryReader { g in
@@ -87,7 +88,13 @@ struct MainView: View {
         }
         .sheet(isPresented: $showLive) { LiveSheet().environmentObject(m) }
         .sheet(isPresented: $showSettings) { SettingsSheet().environmentObject(m) }
-        .sheet(item: $control) { c in CameraSheet(i: c.id).environmentObject(m) }
+        .fullScreenCover(item: $control) { c in
+            PhonePanel(model: m, index: c.id, onEdit: {
+                control = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { edit = c }
+            }, onClose: { control = nil })
+        }
+        .sheet(item: $edit) { c in CameraSheet(i: c.id).environmentObject(m) }
     }
 
     /// Thanh kéo lên / xuống giữa ô lớn và hàng camera (chạm đúp: về mặc định).

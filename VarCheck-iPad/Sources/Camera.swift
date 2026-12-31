@@ -312,7 +312,9 @@ final class Camera {
     private var timer: DispatchSourceTimer?
     // Đồng bộ giờ với iPhone
     private var host = ""
-    private var clockOff: Int64?
+    private var clockOff: Int64? { didSet { clockShared.value = clockOff } }
+    /// Giờ máy này − giờ iPhone (µs), đọc được từ mọi luồng (VAR iPhone dùng).
+    let clockShared = Locked<Int64?>(nil)
     private var clockAt: Int64 = .min
     private var latency: Double?
     private var asking = false

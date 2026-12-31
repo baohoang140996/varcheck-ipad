@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import VarCheckCore
 
@@ -146,6 +147,8 @@ struct VarTimeline: View {
     @State private var span: Double = 6
     @State private var dragStart: Int64?
     @State private var spanStart: Double?
+    @State private var blink = false
+    private let blinkTimer = Timer.publish(every: 0.3, on: .main, in: .common).autoconnect()
 
     private static let steps: [Double] = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60]
 
@@ -162,6 +165,7 @@ struct VarTimeline: View {
         .background(RoundedRectangle(cornerRadius: 14).fill(Theme.surface))
         .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color(hex: 0x1C2430), lineWidth: 1))
         .clipShape(RoundedRectangle(cornerRadius: 14))
+        .onReceive(blinkTimer) { _ in if m.phoneStrip.contains(where: { $0.state == 1 }) { blink.toggle() } }
     }
 
     private var header: some View {
@@ -171,6 +175,13 @@ struct VarTimeline: View {
                     .font(.system(size: 13, weight: .semibold)).foregroundColor(Theme.muted).lineLimit(1).minimumScaleFactor(0.6)
                 Spacer()
                 Text("xem \(String(format: "%.1f", span)) giây").font(.system(size: 14)).foregroundColor(Theme.muted)
+                if !m.phoneStrip.isEmpty {
+                    let done = m.phoneStrip.filter { $0.state >= 2 }.count
+                    Text(done < m.phoneStrip.count ? "TẢI IPHONE \(done)/\(m.phoneStrip.count)" : "ĐỦ HÌNH IPHONE")
+                        .font(.system(size: 14, weight: .bold)).kerning(1)
+                        .foregroundColor(done < m.phoneStrip.count ? Theme.accent : Color(hex: 0x2ECC71))
+                        .padding(.leading, 12)
+                }
             }
             Text(m.wallClock(r.cursor, ms: true))
                 .font(.system(size: 20, weight: .heavy).monospacedDigit())
@@ -255,14 +266,46 @@ struct VarTimeline: View {
         var axis = Path()
         axis.move(to: CGPoint(x: 0, y: baseY)); axis.addLine(to: CGPoint(x: w, y: baseY))
         ctx.stroke(axis, with: .color(.white.opacity(0.25)), lineWidth: 1)
+        // Tải hình gốc iPhone (như Tab): xám chưa tải · vàng nhấp nháy đang tải · xanh đậm đã tải · xanh sáng đang xem hình iPhone
+        let strip = m.phoneStrip
+        if !strip.isEmpty {
+            func st(_ g: PhoneVarJob.PSeg) -> Int { g.state == 3 && m.varFromPad ? 2 : g.state }
+            for g in strip {
+                let xa = max(0, x(g.startUs)), xz = min(w, x(g.endUs))
+                guard xz > xa else { continue }
+                let gap: CGFloat = xz - xa > 4 ? 1 : 0
+                let c: Color = st(g) == 1 ? (blink ? Color(hex: 0xF4B740).opacity(0.53) : Color(hex: 0x3A4552).opacity(0.33))
+                    : st(g) == 2 ? Color(hex: 0x1E8449).opacity(0.47) : st(g) == 3 ? Color(hex: 0x2ECC71).opacity(0.4) : Color(hex: 0x3A4552).opacity(0.33)
+                ctx.fill(Path(CGRect(x: xa + gap, y: baseY - 32, width: xz - xa - 2 * gap, height: 32)), with: .color(c))
+            }
+            // Thanh tổng cả đoạn VAR: khung trắng = phần đang hiện trên thước, vạch vàng = con trỏ
+            let oL: CGFloat = 14, oR = w - 14, oT: CGFloat = 8, oB: CGFloat = 20
+            let aUs = min(r.startUs, strip[0].startUs), zUs = max(r.endUs, strip[strip.count - 1].endUs)
+            if zUs > aUs {
+                func ox(_ t: Int64) -> CGFloat { oL + (oR - oL) * CGFloat(Double(t - aUs) / Double(zUs - aUs)) }
+                ctx.fill(Path(roundedRect: CGRect(x: oL, y: oT, width: oR - oL, height: oB - oT), cornerRadius: 3), with: .color(Color(hex: 0x070A0E)))
+                for g in strip {
+                    let c: Color = st(g) == 1 ? (blink ? Theme.accent : Color(hex: 0x3A4552)) : st(g) == 2 ? Color(hex: 0x1E8449)
+                        : st(g) == 3 ? Color(hex: 0x2ECC71) : Color(hex: 0x3A4552)
+                    let a0 = ox(g.startUs), z0 = max(ox(g.endUs), a0 + 1)
+                    ctx.fill(Path(CGRect(x: a0, y: oT + 1, width: z0 - a0, height: oB - oT - 2)), with: .color(c))
+                }
+                let wa = min(oR, max(oL, ox(cur - Int64(spanUs / 2)))), wz = min(oR, max(oL, ox(cur + Int64(spanUs / 2))))
+                ctx.stroke(Path(CGRect(x: wa, y: oT - 2, width: max(wz - wa, 3), height: oB - oT + 4)), with: .color(.white), lineWidth: 1.5)
+                let cx0 = min(oR, max(oL, ox(cur)))
+                var cl = Path()
+                cl.move(to: CGPoint(x: cx0, y: oT - 4)); cl.addLine(to: CGPoint(x: cx0, y: oB + 4))
+                ctx.stroke(cl, with: .color(Theme.accent), lineWidth: 3)
+            }
+        }
         // Dấu đã đánh
         for mk in m.marks where mk >= r.startUs - 2_000_000 && mk <= r.endUs + 2_000_000 {
             let xx = x(mk)
             guard xx >= 0 && xx <= w else { continue }
             var f = Path()
-            f.move(to: CGPoint(x: xx, y: 10)); f.addLine(to: CGPoint(x: xx, y: baseY))
+            f.move(to: CGPoint(x: xx, y: 28)); f.addLine(to: CGPoint(x: xx, y: baseY))
             ctx.stroke(f, with: .color(Theme.varRed), lineWidth: 2)
-            ctx.fill(Path(CGRect(x: xx, y: 10, width: 16, height: 11)), with: .color(Theme.varRed))
+            ctx.fill(Path(CGRect(x: xx, y: 28, width: 16, height: 11)), with: .color(Theme.varRed))
         }
         // Kim giữa
         var needle = Path()
@@ -283,17 +326,7 @@ struct VarColumn: View {
                 HStack(spacing: 6) { Image(systemName: "arrowtriangle.left.fill"); Text("Trực tiếp") }.font(.system(size: 22, weight: .heavy))
             }
             .buttonStyle(BoxButton(fill: Theme.liveRed, stroke: Theme.liveRed, text: .white, radius: 14, height: 64))
-            HStack(spacing: 6) {
-                Image(systemName: "iphone")
-                Text("VAR iPhone chưa có ở bản iPad · đang xem hình iPad ghi")
-                    .multilineTextAlignment(.center)
-            }
-            .font(.system(size: 14))
-            .foregroundColor(Color(hex: 0x9AA4AE))
-            .padding(10)
-            .frame(maxWidth: .infinity)
-            .card(Color(hex: 0x1A1F26), radius: 12, stroke: Color(hex: 0x3A4552))
-
+            sourceButton
             Text("TỐC ĐỘ").font(.system(size: 14, weight: .bold)).foregroundColor(Theme.muted).frame(maxWidth: .infinity, alignment: .leading)
             HStack(alignment: .top, spacing: 8) {
                 VStack(spacing: 8) { ForEach([0.02, 0.05, 0.1, 0.25, 0.5], id: \.self) { speed($0) } }
@@ -319,6 +352,24 @@ struct VarColumn: View {
             }
             .buttonStyle(BoxButton(fill: Theme.accent, stroke: Theme.accent, text: Theme.onAccent, radius: 16, height: 72))
         }
+    }
+
+    /// Nút nguồn VAR như Tab: xám = iPhone chưa sẵn sàng · xanh = đang xem VAR iPhone · vàng = đang xem VAR iPad.
+    private var sourceButton: some View {
+        let has = m.hasPhoneVar
+        let text = !has ? "VAR iPhone chưa sẵn sàng · đang xem VAR iPad" : m.varFromPad ? "Đang xem VAR iPad · chạm: iPhone" : "VAR iPhone · chạm: lấy VAR iPad"
+        let fg: Color = !has ? Color(hex: 0x9AA4AE) : m.varFromPad ? .black : .white
+        let bg: Color = !has ? Color(hex: 0x1A1F26) : m.varFromPad ? Theme.accent : Color(hex: 0x1B2A22)
+        let st: Color = !has ? Color(hex: 0x3A4552) : m.varFromPad ? Theme.accent : Color(hex: 0x2ECC71)
+        return Button { m.toggleVarSource() } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "iphone")
+                Text(text).multilineTextAlignment(.center)
+            }
+            .font(.system(size: 15, weight: .semibold))
+            .padding(.vertical, 8)
+        }
+        .buttonStyle(BoxButton(fill: bg, stroke: st, text: fg, radius: 12))
     }
 
     private func speed(_ s: Double) -> some View {

@@ -24,6 +24,13 @@
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>VarCheck cần Mạng cục bộ để tìm và nhận hình từ các iPhone chạy VAR Cam.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+	</dict>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_varcam._tcp</string>
