@@ -335,8 +335,13 @@ final class VideoView: UIView {
         onClick?()
         if let i = sink.imagePoint(norm(g.location(in: self))) { onTap?(i, false) }
     }
+    /// Chạm đúp (như Tab): đang phóng thì về vừa màn, chưa phóng thì phóng 3× tại chỗ chạm.
     @objc private func doubleTapped(_ g: UITapGestureRecognizer) {
-        if zoomable && sink.scale > 1.001 { resetZoom() } else { tapped(g) }
+        guard zoomable else { tapped(g); return }
+        if sink.scale > 1.001 { resetZoom() } else {
+            let c = norm(g.location(in: self))
+            zoom(by: 3, cx: c.x, cy: c.y)
+        }
     }
     @objc private func held(_ g: UILongPressGestureRecognizer) {
         guard g.state == .began, let i = sink.imagePoint(norm(g.location(in: self))) else { return }

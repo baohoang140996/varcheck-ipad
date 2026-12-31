@@ -3,7 +3,7 @@ import SwiftUI
 import UIKit
 import VarCheckCore
 
-let APP_VERSION = "0.1"
+let APP_VERSION = "0.2"
 
 /// Cài đặt của app iPad (lưu trong máy). Thiếu trường (bản cũ) thì lấy mặc định.
 struct PadSettings: Codable {
@@ -23,13 +23,28 @@ struct PadSettings: Codable {
     var rightFrac = 0.225
     /// Chiều cao thước thời gian VAR / chiều cao màn.
     var timelineFrac = 0.245
-    var scoreOpen = true
+    var scoreOpen = false
     var hideCams = false
+    /// Bảng điểm trên live: cỡ (0.5–2), vị trí 0…1 trong phần trống, cỡ chữ tên giải.
+    var scoreScale = 1.0
+    var scoreX = 0.03
+    var scoreY = 0.05
+    var titleScale = 1.0
+    /// Ghi hình VAR: 0 cả hai · 1 chỉ iPad · 2 chỉ iPhone.
+    var varRecord = 0
+    /// Tiếng live: false = theo hình đang lên sóng, true = trộn mic các camera trong [mixCams].
+    var audioMix = false
+    var mixCams = [Int]()
+    /// Danh sách thành viên (tên in hoa) để chọn vào ô sân.
+    var players = [String]()
+    /// Bề ngang cột nút màn VAR (điểm).
+    var varColW = 250.0
 
     init() {}
 
     enum CodingKeys: String, CodingKey {
         case cams, score, title, showScore, showClock, destination, customServer, mbps, varSeconds, varSpeed, split, rightFrac, timelineFrac, scoreOpen, hideCams
+        case scoreScale, scoreX, scoreY, titleScale, varRecord, audioMix, mixCams, players, varColW
     }
 
     init(from decoder: Decoder) throws {
@@ -51,7 +66,25 @@ struct PadSettings: Codable {
         timelineFrac = get(.timelineFrac, timelineFrac)
         scoreOpen = get(.scoreOpen, scoreOpen)
         hideCams = get(.hideCams, hideCams)
+        scoreScale = get(.scoreScale, scoreScale)
+        scoreX = get(.scoreX, scoreX)
+        scoreY = get(.scoreY, scoreY)
+        titleScale = get(.titleScale, titleScale)
+        varRecord = get(.varRecord, varRecord)
+        audioMix = get(.audioMix, audioMix)
+        mixCams = get(.mixCams, mixCams)
+        players = get(.players, players)
+        varColW = get(.varColW, varColW)
     }
+}
+
+/// 1 lần bấm ĐÁNH DẤU: giữ 20 giây hình của mọi camera đang ghi (giữ 15 lần gần nhất, như Tab).
+struct SavedMark: Identifiable {
+    let id = UUID()
+    let at: Date
+    let us: Int64
+    let frozen: [Int: Engine.Frozen]
+    let snaps: [Int: CGImage]
 }
 
 /// 1 iPhone thấy trong mạng (Bonjour hoặc quét IP).
@@ -88,6 +121,15 @@ final class PadModel: ObservableObject {
     @Published var progFull = false
     /// Các lần bấm ĐÁNH DẤU (đồng hồ nội bộ, µs).
     @Published private(set) var marks = [Int64]()
+    @Published private(set) var savedMarks = [SavedMark]()
+    /// Mức phóng của từng ô camera (chụm 2 ngón / chạm đúp).
+    @Published var tileZoom = [CGFloat](repeating: 1, count: Engine.cameraCount)
+    @Published private(set) var thermal = ProcessInfo.ThermalState.nominal
+    /// Lúc bấm live (bỏ qua bấm dừng trong 4 giây đầu, như Tab).
+    private(set) var liveAt = Date.distantPast
+    let remote = ScoreRemote()
+    private var varRecordSent = [Int: String]()
+    private var minuteTick = 0
     /// Giờ thật − đồng hồ nội bộ (µs), chốt lúc mở VAR.
     private(set) var clockOffsetUs: Int64 = 0
 
@@ -128,9 +170,12 @@ final class PadModel: ObservableObject {
             c.set(settings.cams[i])
         }
         for (i, v) in tileViews.enumerated() {
+            v.zoomable = true
             v.onClick = { [weak self] in self?.cut(i) }
+            v.onTap = { [weak self] _, hold in if hold { self?.cut(i) } }
+            v.onZoom = { [weak self] k in self?.tileZoom[i] = k }
         }
-        programView.zoomable = true
+        programView.zoomable = false
         programView.onTap = { [weak self] p, hold in
             guard let self else { return }
             self.focus(self.active, p, lock: hold)
@@ -143,6 +188,10 @@ final class PadModel: ObservableObject {
             MainActor.assumeIsolated { self?.poll() }
         }
         UIApplication.shared.isIdleTimerDisabled = true
+        applyAudio()
+        remote.state = { [weak self] in MainActor.assumeIsolated { self?.remoteState() ?? [:] } }
+        remote.act = { [weak self] a in MainActor.assumeIsolated { self?.remoteAct(a) } }
+        remote.start()
         Log.write("app", "VarCheck iPad \(APP_VERSION) mở, \(setCams.count) camera")
         // Lúc mới mở: quét cả mạng 1 lần để thấy iPhone khi Bonjour không qua được (dây LAN / Wi-Fi khác dải)
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.engine.discovery.scan() }
@@ -171,6 +220,10 @@ final class PadModel: ObservableObject {
         if settings.cams.indices.contains(active), settings.cams[active].varOnly,
            let o = camStats.indices.first(where: { camStats[$0].live && settings.cams[$0].isSet && !settings.cams[$0].varOnly }) { cut(o) }
         if rebuildLater, let r = replay, !r.playing { rebuildLater = false; rebuildKeep() }
+        thermal = ProcessInfo.processInfo.thermalState
+        minuteTick += 1
+        if minuteTick % 120 == 0 { varRecordSent = [:] }
+        sendVarRecord()
         let sec = Int(Date().timeIntervalSince1970)
         if sec != boardSecond, settings.showClock || !settings.showScore { refreshScore() }
         boardSecond = sec
@@ -224,29 +277,38 @@ final class PadModel: ObservableObject {
         return p.count == 4 && p.allSatisfy { Int($0).map { (0...255).contains($0) } ?? false }
     }
 
-    /// Thêm camera từ hộp Thêm camera. Trả lời báo lỗi (nil = được).
+    /// Thêm camera iPhone theo IP (giữ cho chỗ cũ gọi).
     func addCamera(name: String, address: String, varOnly: Bool, main: Bool) -> String? {
-        let a = address.trimmingCharacters(in: .whitespaces)
-        guard Self.validIP(a) else { return "Địa chỉ IP chưa đúng (ví dụ 192.168.1.92)" }
-        if let i = settings.cams.firstIndex(where: { $0.isSet && $0.address == a }) { return "iPhone này đã có ở \(camName(i))" }
-        guard let i = emptySlot else { return "Đã dùng hết \(Engine.cameraCount) ô camera" }
-        var c = CamConfig(name: name.trimmingCharacters(in: .whitespaces), address: a)
+        var c = CamConfig(name: name.trimmingCharacters(in: .whitespaces), address: address.trimmingCharacters(in: .whitespaces))
         c.varOnly = varOnly
-        if main, i != 0 {
+        return saveCamera(nil, c, secret: nil, main: main)
+    }
+
+    /// Thêm ([i] = nil) hoặc sửa 1 camera từ hộp camera. [secret] = mật khẩu camera IP (Keychain). Trả lời báo lỗi (nil = được).
+    func saveCamera(_ i: Int?, _ c0: CamConfig, secret: String?, main: Bool) -> String? {
+        var c = c0
+        c.address = c.address.trimmingCharacters(in: .whitespaces)
+        if c.kind == .iphone || c.serial.isEmpty || !c.address.isEmpty {
+            guard Self.validIP(c.address) else { return c.kind == .iphone ? "Địa chỉ IP chưa đúng (ví dụ 192.168.1.92)" : "IP camera chưa đúng (vd 192.168.1.20)" }
+        }
+        if let k = settings.cams.firstIndex(where: { $0.isSet && $0.address == c.address && !c.address.isEmpty }), k != i { return "Camera này đã có ở \(camName(k))" }
+        if let s = secret, c.kind != .iphone { CamSecret.save(c.secretID, s) }
+        guard let slot = i ?? emptySlot else { return "Đã dùng hết \(Engine.cameraCount) ô camera" }
+        settings.cams[slot] = c
+        engine.cameras[slot].set(c)
+        if main, slot != 0 {
             // Camera chính: lên ô đầu, các ô khác lùi lại
             var cams = settings.cams.filter { $0.isSet }
+            if let k = cams.firstIndex(of: c) { cams.remove(at: k) }
             cams.insert(c, at: 0)
             while cams.count < Engine.cameraCount { cams.append(CamConfig()) }
             settings.cams = cams
             for (k, cc) in cams.enumerated() { engine.cameras[k].set(cc) }
             active = 0
-        } else {
-            settings.cams[i] = c
-            engine.cameras[i].set(c)
         }
-        nearby.removeAll { $0.address == a }
-        Log.write("camera", "thêm \(c.label) \(varOnly ? "(chỉ Check VAR)" : "")")
-        say("Đã thêm \(c.label)")
+        if c.varOnly, active == slot, let o = setCams.first(where: { !settings.cams[$0].varOnly && camStats[$0].live }) { cut(o) }
+        nearby.removeAll { $0.address == c.address }
+        Log.write("camera", "\(i == nil ? "thêm" : "sửa") \(c.label) \(c.varOnly ? "(chỉ Check VAR)" : "")")
         return nil
     }
 
@@ -327,9 +389,10 @@ final class PadModel: ObservableObject {
             }
             return
         }
-        let st = ScoreGraphic.Style(title: s.title, titleScale: 1, logo: nil, clock: s.showClock ? clock : nil,
-                                    px: max(1.5, wide / ScoreGraphic.refWidth))
-        engine.setOverlay(ScoreGraphic.render(s.score, st), refWidth: ScoreGraphic.refWidth, at: CGPoint(x: 0.03, y: 0.05))
+        let k = min(2, max(0.5, s.scoreScale))
+        let st = ScoreGraphic.Style(title: s.title, titleScale: CGFloat(s.titleScale), logo: nil, clock: s.showClock ? clock : nil,
+                                    px: max(1.5, wide / ScoreGraphic.refWidth * CGFloat(k)))
+        engine.setOverlay(ScoreGraphic.render(s.score, st), refWidth: ScoreGraphic.refWidth / CGFloat(k), at: CGPoint(x: s.scoreX, y: s.scoreY))
     }
     static let clockFmt: DateFormatter = {
         let f = DateFormatter()
@@ -353,17 +416,20 @@ final class PadModel: ObservableObject {
         engine.setOutput(spec)
     }
 
-    func goLive() {
+    @discardableResult
+    func goLive() -> Bool {
         let d = settings.destination
         let server = d == .custom ? settings.customServer : d.server
         let key = streamKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let t = RTMPTarget(server: server, key: key) else {
-            message = key.isEmpty ? "Chưa dán khoá live (stream key)." : "Địa chỉ máy chủ live chưa đúng."
-            return
+            message = key.isEmpty ? "Chưa dán khoá live (stream key) cho \(d.short) — bấm ⚙ Live tổng để dán." : "Địa chỉ máy chủ live chưa đúng."
+            return false
         }
         if !KeyStore.save(d, key) { Log.write("live", "không lưu được khoá vào Keychain") }
-        if !engine.goLive(t, spec) { message = "Không mở được bộ nén hình." }
+        guard engine.goLive(t, spec) else { message = "Không mở được bộ nén hình."; return false }
+        liveAt = Date()
         poll()
+        return true
     }
 
     func stopLive() {
@@ -374,11 +440,121 @@ final class PadModel: ObservableObject {
     // MARK: Đánh dấu + VAR
 
     func mark() {
-        marks.append(nowUs())
+        let now = nowUs()
+        marks.append(now)
         if marks.count > 50 { marks.removeFirst() }
         let t = Self.clockFmt.string(from: Date())
-        Log.write("VAR", "đánh dấu \(t)")
-        say("Đã đánh dấu \(t) — bấm CHECK VAR để xem lại")
+        let f = engine.freeze(windowUs: 20_000_000)
+        if !f.isEmpty {
+            let sn = Dictionary(uniqueKeysWithValues: f.keys.compactMap { i in tileViews[i].sink.snapshot().map { (i, $0) } })
+            savedMarks.insert(SavedMark(at: Date(), us: now, frozen: f, snaps: sn), at: 0)
+            if savedMarks.count > 15 { savedMarks.removeLast() }
+        }
+        Log.write("VAR", "đánh dấu \(t), giữ \(f.count) camera")
+        say("Đã đánh dấu \(t) — giữ 20 giây của \(f.count) camera")
+    }
+
+    func clearMarks() { savedMarks = [] }
+
+    /// Mở 1 tình huống đã đánh dấu trong màn CHECK VAR.
+    func openMark(_ mk: SavedMark) {
+        frozen = mk.frozen
+        snaps = mk.snaps
+        clockOffsetUs = Int64(mk.at.timeIntervalSince1970 * 1_000_000) - mk.us
+        if frozen[varCam] == nil { varCam = frozen[active] != nil ? active : frozen.keys.sorted()[0] }
+        phoneFrames = [:]
+        varFromPad = false
+        buildReplay(cursor: nil, play: false)
+        startPhoneVar()
+        if let r = replay { r.seek(max(r.startUs, min(mk.us, r.endUs) - 6_000_000)) }
+        Log.write("VAR", "mở tình huống \(Self.clockFmt.string(from: mk.at))")
+    }
+
+    /// Nút 🛠: dựng lại đoạn đang xem (khi hình đen / đứng).
+    func repairVar() {
+        guard replay != nil else { return }
+        Log.write("VAR", "gỡ lỗi: dựng lại góc \(varCam + 1)")
+        rebuildKeep()
+        say("Đã dựng lại hình VAR")
+    }
+
+    // MARK: Ghi hình VAR trên iPhone, tiếng, thành viên
+
+    /// Báo iPhone có tự ghi VAR không ("Chỉ iPad" thì không), như Tab gửi mỗi phút.
+    private func sendVarRecord() {
+        let on = settings.varRecord != 1
+        for i in setCams where settings.cams[i].isIphone && camStats[i].live {
+            let h = engine.cameras[i].hostNow.value
+            let key = "\(h)|\(on)"
+            guard !h.isEmpty, varRecordSent[i] != key else { continue }
+            varRecordSent[i] = key
+            VarCamHTTP.call(h, "POST", "/settings", ["varRecord": on, "clock": false], pin: settings.cams[i].pin, timeout: 3) { _, _ in }
+        }
+    }
+
+    func setVarRecord(_ m: Int) {
+        settings.varRecord = m
+        varRecordSent = [:]
+        sendVarRecord()
+    }
+
+    func applyAudio() {
+        engine.mixer.set(mode: settings.audioMix ? .mix(Set(settings.mixCams)) : .follow)
+    }
+
+    var audioLabel: String { settings.audioMix ? "trộn \(settings.mixCams.filter { settings.cams.indices.contains($0) && settings.cams[$0].isSet }.count) mic" : "theo hình" }
+
+    /// Nhập file sao lưu của app Quỹ Pickleball → danh sách thành viên.
+    func importQuy(_ data: Data) -> String {
+        guard let d = try? JSONSerialization.jsonObject(with: data) as? [String: Any], d["app"] as? String == "pickleball-quy",
+              let hist = d["history"] as? [String: Any], let sessions = hist["sessions"] as? [[String: Any]] else {
+            return "Không phải file sao lưu Quỹ Pickleball"
+        }
+        var names = [String]()
+        for se in sessions {
+            for p in se["players"] as? [[String: Any]] ?? [] {
+                let n = (p["name"] as? String ?? "").replacingOccurrences(of: "/", with: " ").trimmingCharacters(in: .whitespaces)
+                if !n.isEmpty, !names.contains(where: { $0.lowercased() == n.lowercased() }) { names.append(n) }
+            }
+        }
+        var added = 0
+        for n in names {
+            let up = n.uppercased()
+            if !settings.players.contains(where: { $0.lowercased() == up.lowercased() }) { settings.players.append(up); added += 1 }
+        }
+        return "\(names.count) người trong file · thêm mới \(added)."
+    }
+
+    func addPlayer(_ n: String) {
+        let up = n.trimmingCharacters(in: .whitespaces).uppercased()
+        guard !up.isEmpty, !settings.players.contains(up) else { return }
+        settings.players.append(up)
+    }
+
+    func removePlayer(_ n: String) { settings.players.removeAll { $0 == n } }
+
+    // MARK: Bấm điểm trên điện thoại
+
+    private func remoteState() -> [String: Any] {
+        let s = settings.score
+        return ["names": s.names, "scores": s.scores, "serving": s.serving, "server": s.server, "firstServe": s.firstServe,
+                "games": s.games, "target": s.target, "gameWinner": s.gameWinner ?? -1, "call": s.call,
+                "serverName": s.currentServer.name, "serverOnRight": s.serverOnRight]
+    }
+
+    private func remoteAct(_ a: String) -> String? {
+        let s = settings.score
+        switch a {
+        case "serve", "recv":
+            guard s.gameWinner == nil else { return "Ván đã xong — bấm Ván mới" }
+            score { $0.rallyWon(a == "serve" ? $0.serving : $0.receiving) }
+        case "undo":
+            guard canUndo else { return "Không còn gì để hoàn tác" }
+            undoScore()
+        case "game": score { $0.newGame() }
+        default: return "Lệnh lạ"
+        }
+        return nil
     }
 
     /// Góc đang xem trong VAR.
@@ -468,7 +644,7 @@ final class PadModel: ObservableObject {
         // Con trỏ ở lần đánh dấu mới nhất trong đoạn (không có thì lùi 5 giây từ cuối)
         if let r = replay {
             let m = marks.last { $0 >= r.startUs && $0 <= r.endUs + 2_000_000 }
-            r.seek(min(m ?? (r.endUs - 5_000_000), r.endUs))
+            r.seek(min(m ?? (r.endUs - 6_000_000), r.endUs))
         }
         Log.write("VAR", "mở \(settings.varSeconds) s, góc \(varCam + 1)")
     }

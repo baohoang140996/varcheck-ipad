@@ -7,11 +7,12 @@ struct VarView: View {
     @EnvironmentObject var m: PadModel
     @ObservedObject var r: Replay
     @State private var fracStart: Double?
+    @State private var colStart: Double?
 
     var body: some View {
         GeometryReader { g in
             let W = g.size.width - 20, H = g.size.height - 20
-            HStack(spacing: 10) {
+            HStack(spacing: 0) {
                 VStack(spacing: 0) {
                     AngleStrip()
                         .frame(height: max(70, H * 0.105))
@@ -22,11 +23,28 @@ struct VarView: View {
                     VarTimeline(r: r)
                         .frame(height: H * m.settings.timelineFrac)
                 }
+                colHandle
                 VarColumn(r: r)
-                    .frame(width: max(250, W * 0.145))
+                    .frame(width: CGFloat(m.settings.varColW))
             }
             .padding(10)
         }
+    }
+
+    /// Mép trái cột nút: kéo để rộng / hẹp (170–520), chạm đúp về mặc định.
+    private var colHandle: some View {
+        ZStack {
+            Color.clear
+            Capsule().fill(Color(hex: 0x3A4452)).frame(width: 4, height: 60)
+        }
+        .frame(width: 16)
+        .contentShape(Rectangle())
+        .gesture(DragGesture(minimumDistance: 2).onChanged { v in
+            let s0 = colStart ?? m.settings.varColW
+            colStart = s0
+            m.settings.varColW = min(520, max(170, s0 - Double(v.translation.width)))
+        }.onEnded { _ in colStart = nil })
+        .onTapGesture(count: 2) { m.settings.varColW = 250 }
     }
 
     /// Thanh kéo chia hình VAR và thước thời gian (chạm đúp: về mặc định).
@@ -67,7 +85,7 @@ struct AngleStrip: View {
                 if let img = m.snaps[i] {
                     Image(decorative: img, scale: 1).resizable().aspectRatio(contentMode: .fill)
                 }
-                Text("\(m.camName(i)) · \(st.height)p \(m.frozen[i]?.fps ?? st.fps)fps")
+                Text("\(m.camName(i)) · \(st.height > 0 ? st.height : 1080)p · \(m.frozen[i]?.fps ?? st.fps)fps")
                     .font(.system(size: 12, weight: .bold))
                     .foregroundColor(.white)
                     .lineLimit(1)
@@ -87,6 +105,7 @@ struct AngleStrip: View {
             .aspectRatio(16 / 9, contentMode: .fit)
             .clipShape(RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(on ? Theme.accent : Theme.stroke, lineWidth: on ? 3 : 1))
+            .opacity(on ? 1 : 0.55)
         }
         .buttonStyle(.plain)
     }
@@ -120,6 +139,11 @@ struct ZoomFrame: View {
                 Spacer()
                 HStack {
                     Spacer()
+                    if zoom > 1.01 {
+                        Button { v?.resetZoom() } label: { Text("⤢ Vừa màn hình").font(.system(size: 16, weight: .bold)).padding(.horizontal, 14).frame(height: 46) }
+                            .foregroundColor(.white)
+                            .background(Capsule().fill(Color.black.opacity(0.6)))
+                    }
                     HStack(spacing: 0) {
                         Button { v?.zoom(by: 1 / 1.25) } label: { Image(systemName: "minus").frame(width: 56, height: 46) }
                             .background(Color(hex: 0x123B3B))
@@ -171,7 +195,7 @@ struct VarTimeline: View {
     private var header: some View {
         ZStack {
             HStack {
-                Text("◀ KÉO ĐỂ TUA · CHỤM 2 NGÓN: PHÓNG TO / THU NHỎ ▶")
+                Text("◀ KÉO ĐỂ TUA · 2 NGÓN: PHÓNG TO / THU NHỎ ▶")
                     .font(.system(size: 13, weight: .semibold)).foregroundColor(Theme.muted).lineLimit(1).minimumScaleFactor(0.6)
                 Spacer()
                 Text("xem \(String(format: "%.1f", span)) giây").font(.system(size: 14)).foregroundColor(Theme.muted)
@@ -322,10 +346,15 @@ struct VarColumn: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            Button { m.closeVar() } label: {
-                HStack(spacing: 6) { Image(systemName: "arrowtriangle.left.fill"); Text("Trực tiếp") }.font(.system(size: 22, weight: .heavy))
+            HStack(spacing: 8) {
+                Button { m.closeVar() } label: {
+                    Text("◀ Trực tiếp").font(.system(size: 22, weight: .heavy)).lineLimit(1).minimumScaleFactor(0.6)
+                }
+                .buttonStyle(BoxButton(fill: Theme.liveRed, stroke: Theme.liveRed, text: .white, radius: 14, height: 64))
+                Button { m.repairVar() } label: { Text("🛠").font(.system(size: 24)) }
+                    .buttonStyle(BoxButton(fill: Theme.surface2, radius: 14, height: 64, wide: false, pad: 12))
+                    .accessibilityLabel("Gỡ lỗi VAR…")
             }
-            .buttonStyle(BoxButton(fill: Theme.liveRed, stroke: Theme.liveRed, text: .white, radius: 14, height: 64))
             sourceButton
             Text("TỐC ĐỘ").font(.system(size: 14, weight: .bold)).foregroundColor(Theme.muted).frame(maxWidth: .infinity, alignment: .leading)
             HStack(alignment: .top, spacing: 8) {
@@ -357,15 +386,12 @@ struct VarColumn: View {
     /// Nút nguồn VAR như Tab: xám = iPhone chưa sẵn sàng · xanh = đang xem VAR iPhone · vàng = đang xem VAR iPad.
     private var sourceButton: some View {
         let has = m.hasPhoneVar
-        let text = !has ? "VAR iPhone chưa sẵn sàng · đang xem VAR iPad" : m.varFromPad ? "Đang xem VAR iPad · chạm: iPhone" : "VAR iPhone · chạm: lấy VAR iPad"
+        let text = !has ? "📱 VAR iPhone chưa sẵn sàng · đang xem VAR iPad" : m.varFromPad ? "💾 Đang xem VAR iPad · chạm: iPhone" : "📱 VAR iPhone · chạm: lấy VAR iPad"
         let fg: Color = !has ? Color(hex: 0x9AA4AE) : m.varFromPad ? .black : .white
         let bg: Color = !has ? Color(hex: 0x1A1F26) : m.varFromPad ? Theme.accent : Color(hex: 0x1B2A22)
         let st: Color = !has ? Color(hex: 0x3A4552) : m.varFromPad ? Theme.accent : Color(hex: 0x2ECC71)
         return Button { m.toggleVarSource() } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "iphone")
-                Text(text).multilineTextAlignment(.center)
-            }
+            Text(text).multilineTextAlignment(.center)
             .font(.system(size: 15, weight: .semibold))
             .padding(.vertical, 8)
         }
