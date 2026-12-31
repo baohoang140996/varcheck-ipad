@@ -133,7 +133,7 @@ struct PhonePanel: View {
                             }
                         }
                         .overlay(alignment: .bottom) {
-                            Text("Bấm: lấy nét  ·  Giữ: khoá nét & sáng").font(.system(size: 12)).foregroundColor(.white)
+                            Text("Chạm: lấy nét  ·  Giữ: khoá nét & sáng").font(.system(size: 12)).foregroundColor(.white)
                                 .padding(.horizontal, 10).padding(.vertical, 4).background(Theme.bg.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
                                 .padding(.bottom, 8).allowsHitTesting(false)
                         }
@@ -222,7 +222,7 @@ struct PhonePanel: View {
             if c.str("lighting") == "manual", c.has("shutterSteps") {
                 HStack(spacing: 12) {
                     stepper("MÀN TRẬP", "1/\(Int(c.num("manualShutter"))) s", "manualShutter", c.ints("shutterSteps"))
-                    stepper("ISO", "\(Int(c.num("manualISO")))", "manualISO", c.ints("isoSteps"))
+                    stepper("ISO (BƯỚC 5)", "\(Int(c.num("manualISO")))", "manualISO", c.ints("isoSteps"))
                 }
             }
             let caps = c.s["caps"] as? [String: Any]
