@@ -304,6 +304,8 @@ final class Camera {
     private var lastFrame: Int64 = 0
     private var lastPing: Int64 = 0
     private var playing = false
+    /// Đang chỉ giải mã khung gốc (camera Chỉ Check VAR).
+    private var keyOnly = false
     private var count = 0
     private var bytes = 0
     private var tickAt: Int64 = 0
@@ -603,7 +605,15 @@ final class Camera {
         count += 1
         attempts = 0
         recorder.append(data, format: f, key: au.key, wallUs: au.wallUs)
-        decoder.decode(data, format: f, key: au.key, timeUs: au.wallUs)
+        // Camera "Chỉ Check VAR": vẫn ghi đủ mọi khung cho VAR, nhưng chỉ giải mã khung gốc (~1 ảnh/giây) cho ô nhỏ
+        // → iPad đỡ tốn bộ giải mã. Thôi "Chỉ Check VAR" thì chờ khung gốc kế tiếp rồi giải mã lại đủ.
+        if config.varOnly {
+            keyOnly = true
+            if au.key { decoder.decode(data, format: f, key: au.key, timeUs: au.wallUs) }
+        } else if !keyOnly || au.key {
+            keyOnly = false
+            decoder.decode(data, format: f, key: au.key, timeUs: au.wallUs)
+        }
         if let off = clockOff, au.key {
             let l = CamSync.latencyUs(ts: au.ts, wallUs: au.wallUs, offUs: off)
             if l > -20_000 && l < 1_500_000 {
