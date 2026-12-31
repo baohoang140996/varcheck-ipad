@@ -1,0 +1,44 @@
+# Tạo VarCheckPad.xcodeproj bằng XcodeGen:  brew install xcodegen && xcodegen generate
+# Lõi (RTSP, RTMP, luật điểm…) dùng chung với bản Mac: ../VarCheck-Mac/Sources/VarCheckCore
+name: VarCheckPad
+options:
+  bundleIdPrefix: com.varcheck
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  VarCheckCore:
+    type: library.static
+    platform: iOS
+    sources:
+      - path: ../VarCheck-Mac/Sources/VarCheckCore
+    settings:
+      base:
+        SWIFT_VERSION: "5.0"
+        PRODUCT_NAME: VarCheckCore
+  VarCheckPad:
+    type: application
+    platform: iOS
+    dependencies:
+      - target: VarCheckCore
+    sources:
+      - path: Sources
+      - path: VarCheckPad
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_NAME: VarCheck
+        PRODUCT_BUNDLE_IDENTIFIER: com.varcheck.pad
+        INFOPLIST_FILE: VarCheckPad/Info.plist
+        TARGETED_DEVICE_FAMILY: "2"
+        SWIFT_VERSION: "5.0"
+        MARKETING_VERSION: "0.1"
+        CURRENT_PROJECT_VERSION: "1"
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_BITCODE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+schemes:
+  VarCheckPad:
+    build:
+      targets:
+        VarCheckPad: all

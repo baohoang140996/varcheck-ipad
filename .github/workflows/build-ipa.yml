@@ -1,0 +1,66 @@
+# Dựng VarCheck cho iPad (IPA chưa ký) trên máy Mac của GitHub — không cần có Mac.
+# File này chạy ở kho CÔNG KHAI baohoang140996/varcheck-ipad (kho công khai được dùng máy Mac miễn phí).
+# Đẩy code sang đó: bash VarCheck-iPad/tools/day-sang-kho-cong-khai.sh
+# Tải: tab Actions → bản dựng mới nhất → Artifacts → VarCheck-iPad, rồi cài vào iPad bằng Sideloadly (Windows).
+name: VarCheck iPad
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: varcheck-ipad-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cài XcodeGen
+        run: brew install xcodegen
+
+      - name: Tạo project
+        run: cd VarCheck-iPad && xcodegen generate
+
+      - name: Dựng app (không ký)
+        run: |
+          set -o pipefail
+          cd VarCheck-iPad
+          xcodebuild -project VarCheckPad.xcodeproj -scheme VarCheckPad -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build 2>&1 | tee build.log | grep -E "error:|warning: unre|BUILD" || true
+          test -d build/Build/Products/Release-iphoneos/VarCheck.app
+
+      - name: Báo lỗi dựng
+        if: failure()
+        run: |
+          cd VarCheck-iPad
+          echo '### Lỗi dựng' >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          grep -E "error:" build.log | sed -E 's#^.*/VarCheck-(iPad|Mac)/#\1/#' | sort -u | head -80 >> $GITHUB_STEP_SUMMARY || true
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+      - name: Đóng gói IPA
+        run: |
+          cd VarCheck-iPad
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/VarCheck.app Payload/
+          zip -qry VarCheck-iPad.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VarCheck-iPad
+          path: VarCheck-iPad/VarCheck-iPad.ipa
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: VarCheck-iPad/build.log
