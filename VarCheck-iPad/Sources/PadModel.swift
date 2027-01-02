@@ -3,7 +3,7 @@ import SwiftUI
 import UIKit
 import VarCheckCore
 
-let APP_VERSION = "0.2"
+let APP_VERSION = "0.3"
 
 /// Cài đặt của app iPad (lưu trong máy). Thiếu trường (bản cũ) thì lấy mặc định.
 struct PadSettings: Codable {
@@ -463,6 +463,10 @@ final class PadModel: ObservableObject {
         clockOffsetUs = Int64(mk.at.timeIntervalSince1970 * 1_000_000) - mk.us
         if frozen[varCam] == nil { varCam = frozen[active] != nil ? active : frozen.keys.sorted()[0] }
         phoneFrames = [:]
+        phoneLines = [:]
+        phoneBounces = [:]
+        autoJumpCam = varCam
+        autoJumpBefore = mk.us + 1_000_000
         varFromPad = false
         buildReplay(cursor: nil, play: false)
         startPhoneVar()
@@ -570,6 +574,17 @@ final class PadModel: ObservableObject {
     @Published private(set) var phoneWhy = ""
     private var phoneFrames = [Int: [RecFrame]]()
     private var phoneJob: PhoneVarJob?
+    /// Camera vạch: vạch đã căn + các lần bóng nảy iPhone dò được, theo từng góc.
+    @Published private(set) var phoneLines = [Int: PadLine]()
+    @Published private(set) var phoneBounces = [Int: [PadBounce]]()
+    /// Vẽ vạch đè lên hình VAR (nút 📏).
+    @Published var showLine = true { didSet { applyLineOverlay() } }
+    private weak var replayView: VideoView?
+    /// Vừa mở VAR: khi có danh sách bóng nảy của góc này thì tự nhảy tới lần nảy gần nhất trước [autoJumpBefore].
+    private var autoJumpCam: Int?
+    private var autoJumpBefore: Int64 = .max
+    var varLine: PadLine? { phoneLines[varCam] }
+    var varBounces: [PadBounce] { phoneBounces[varCam] ?? [] }
     private var rebuildLater = false
     var hasPhoneVar: Bool { !(phoneFrames[varCam] ?? []).isEmpty }
 
@@ -595,6 +610,21 @@ final class PadModel: ObservableObject {
         j.onWhy = { [weak self] w in
             guard let self, self.phoneJob === j else { return }
             self.phoneWhy = w
+        }
+        j.onLine = { [weak self] l in
+            guard let self, self.phoneJob === j else { return }
+            if let l { self.phoneLines[i] = l } else { self.phoneLines[i] = nil }
+            self.applyLineOverlay()
+        }
+        j.onBounces = { [weak self] b in
+            guard let self, self.phoneJob === j else { return }
+            self.phoneBounces[i] = b
+            guard self.autoJumpCam == i, self.varCam == i, let r = self.replay, !r.playing else { return }
+            self.autoJumpCam = nil
+            if let t = b.last(where: { $0.us <= self.autoJumpBefore && $0.us >= r.startUs })?.us {
+                r.seek(t)
+                self.say("Nhảy tới lần bóng nảy gần vạch lúc \(self.wallClock(t, ms: true))")
+            }
         }
         j.onFrames = { [weak self] fr in
             guard let self, self.phoneJob === j else { return }
@@ -638,6 +668,10 @@ final class PadModel: ObservableObject {
         snaps = Dictionary(uniqueKeysWithValues: f.keys.compactMap { i in tileViews[i].sink.snapshot().map { (i, $0) } })
         if f[varCam] == nil { varCam = f[active] != nil ? active : f.keys.sorted()[0] }
         phoneFrames = [:]
+        phoneLines = [:]
+        phoneBounces = [:]
+        autoJumpCam = varCam
+        autoJumpBefore = .max
         varFromPad = false
         buildReplay(cursor: nil, play: false)
         startPhoneVar()
@@ -662,6 +696,8 @@ final class PadModel: ObservableObject {
         v.zoomable = true
         let r = engine.openReplay([varCam], from: frames(for: varCam), views: [v])
         replay = r
+        replayView = v
+        applyLineOverlay()
         guard let r else { message = "Không đọc được đoạn đã ghi."; return }
         r.speed = settings.varSpeed
         if let cursor { r.seek(cursor) }
@@ -677,11 +713,48 @@ final class PadModel: ObservableObject {
         phoneJob?.cancel()
         phoneJob = nil
         phoneFrames = [:]
+        phoneLines = [:]
+        phoneBounces = [:]
+        autoJumpCam = nil
         phoneStrip = []
         replay?.close()
         replay = nil
         frozen = [:]
         snaps = [:]
+    }
+
+    // MARK: Camera vạch trong VAR
+
+    private func applyLineOverlay() {
+        replayView?.lineMarks = showLine ? varLine.map { [$0.a, $0.b] } : nil
+    }
+
+    /// Lần nảy trùng con trỏ (trong nửa khung hình).
+    func bounce(at t: Int64, frameUs: Int64) -> PadBounce? {
+        let tol = max(10_000, frameUs / 2 + 2_000)
+        return varBounces.min { abs($0.us - t) < abs($1.us - t) }.flatMap { abs($0.us - t) <= tol ? $0 : nil }
+    }
+
+    /// Vẽ vòng tròn chỗ bóng chạm đất đúng lúc nảy.
+    func updateBounceDot(_ t: Int64, frameUs: Int64) {
+        guard let v = replayView else { return }
+        if showLine, let b = bounce(at: t, frameUs: frameUs) {
+            let c: UIColor = b.verdict == "in" ? UIColor(red: 0.18, green: 0.8, blue: 0.44, alpha: 1)
+                : b.verdict == "out" ? UIColor(red: 0.91, green: 0.3, blue: 0.24, alpha: 1) : UIColor(red: 0.96, green: 0.72, blue: 0.25, alpha: 1)
+            if v.bounceDot?.p != b.p || v.bounceDot?.color != c { v.bounceDot = (b.p, b.r, c) }
+        } else if v.bounceDot != nil {
+            v.bounceDot = nil
+        }
+    }
+
+    /// Nút ◀ Nảy / Nảy ▶: nhảy tới lần bóng nảy trước / sau con trỏ.
+    func jumpBounce(_ dir: Int) {
+        guard let r = replay else { return }
+        let c = r.cursor
+        let t = dir < 0 ? varBounces.last(where: { $0.us < c - 5_000 })?.us : varBounces.first(where: { $0.us > c + 5_000 })?.us
+        guard let t else { say(dir < 0 ? "Không còn lần nảy nào trước đó" : "Không còn lần nảy nào sau đó"); return }
+        r.pause()
+        r.seek(t)
     }
 
     /// Giờ thật (HH:mm:ss.SSS) của 1 thời điểm trong VAR.

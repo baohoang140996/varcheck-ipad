@@ -30,6 +30,9 @@ final class PhoneVarJob {
     var onStrip: (([PSeg]) -> Void)?
     var onFrames: (([RecFrame]) -> Void)?
     var onWhy: ((String) -> Void)?
+    /// Camera vạch (VAR Cam 1.15+): vạch đã căn và các lần bóng nảy iPhone dò được, giờ đã đổi sang giờ iPad.
+    var onLine: ((PadLine?) -> Void)?
+    var onBounces: (([PadBounce]) -> Void)?
 
     /// [clockOffUs] = giờ iPad − giờ iPhone, [latencyUs] = độ trễ hình; cùng cách đổi giờ như bản Tab / Windows.
     init(index: Int, host: String, pin: String, clockOffUs: Int64, latencyUs: Int64, fromUs: Int64, toUs: Int64) {
@@ -48,13 +51,19 @@ final class PhoneVarJob {
     private func main(_ f: @escaping () -> Void) { DispatchQueue.main.async { if !self.cancelled.value { f() } } }
 
     private func run() {
-        guard let list = varList() else {
+        guard let res = varList() else {
             main { self.onWhy?("iPhone chưa có VAR trong máy (cần VAR Cam 1.14 trở lên)") }
             Log.write("VAR iPhone", "cam\(index + 1): iPhone không trả danh sách VAR")
             return
         }
+        let (list, extra) = res
         func s(_ r: Remote) -> Int64 { r.startMs * 1000 + offUs }
         func e(_ r: Remote) -> Int64 { r.endMs * 1000 + offUs }
+        let line = PadLine(extra["line"])
+        let bounces = ((extra["bounces"] as? [[String: Any]]) ?? []).compactMap { PadBounce($0, offUs: offUs) }
+            .filter { $0.us >= fromUs - 1_000_000 && $0.us <= toUs + 2_000_000 }
+        main { self.onLine?(line); self.onBounces?(bounces) }
+        if !bounces.isEmpty { Log.write("VAR iPhone", "cam\(index + 1): \(bounces.count) lần bóng nảy gần vạch") }
         let order = list.filter { e($0) > fromUs && s($0) < toUs + 2_000_000 }.sorted { $0.startMs < $1.startMs }
         guard !order.isEmpty else {
             main { self.onWhy?("iPhone chưa ghi đoạn nào trong khoảng này") }
@@ -109,16 +118,17 @@ final class PhoneVarJob {
         Log.write("VAR iPhone", "cam\(index + 1): tải \(got)/\(order.count) đoạn trong \(Int(Date().timeIntervalSince(t0) * 1000)) ms")
     }
 
-    private func varList() -> [Remote]? {
+    private func varList() -> ([Remote], [String: Any])? {
         let sem = DispatchSemaphore(value: 0)
-        var out: [Remote]?
+        var out: ([Remote], [String: Any])?
         VarCamHTTP.call(host, "GET", "/var/list?flush=1", [:], pin: pin, timeout: 3) { code, j in
             if code == 200, j["pts"] as? String == "host", let a = j["segments"] as? [[String: Any]] {
-                out = a.compactMap { o in
+                let segs: [Remote] = a.compactMap { o in
                     guard let n = o["name"] as? String, let s = (o["startMs"] as? NSNumber)?.int64Value,
                           let e = (o["endMs"] as? NSNumber)?.int64Value else { return nil }
                     return Remote(name: n, startMs: s, endMs: e)
                 }
+                out = (segs, j)
             }
             sem.signal()
         }
@@ -251,4 +261,52 @@ final class PhoneVarJob {
         if let k = all.firstIndex(where: { $0.key }) { all.removeFirst(k) }
         return all
     }
+}
+
+/// Vạch đã căn của camera vạch: 2 điểm trên hình gốc (0…1) + phía TRONG sân (+1 / −1, dấu tích chéo).
+struct PadLine: Equatable {
+    let a: CGPoint
+    let b: CGPoint
+    let inSign: Int
+
+    init(a: CGPoint, b: CGPoint, inSign: Int) { self.a = a; self.b = b; self.inSign = inSign }
+
+    init?(_ any: Any?) {
+        guard let o = any as? [String: Any], let p = o["pts"] as? [NSNumber], p.count == 4,
+              let i = (o["in"] as? NSNumber)?.intValue, i == 1 || i == -1 else { return nil }
+        a = CGPoint(x: p[0].doubleValue, y: p[1].doubleValue)
+        b = CGPoint(x: p[2].doubleValue, y: p[3].doubleValue)
+        inSign = i
+    }
+}
+
+/// 1 lần bóng nảy gần vạch do iPhone dò (thử nghiệm — trọng tài vẫn là người quyết định).
+struct PadBounce: Equatable {
+    /// Giờ iPad (µs, cùng đồng hồ với khung VAR).
+    let us: Int64
+    /// Điểm chạm đất trên hình gốc (0…1) và bán kính bóng (theo bề ngang hình).
+    let p: CGPoint
+    let r: CGFloat
+    /// Khoảng cách điểm chạm tới TÂM vạch (cm), dương = về phía ngoài sân.
+    let dCm: Double
+    /// "in" / "out" / "close".
+    let verdict: String
+    /// "cao" / "vừa" / "thấp".
+    let conf: String
+
+    init?(_ o: [String: Any], offUs: Int64) {
+        guard let ms = (o["ms"] as? NSNumber)?.int64Value, let x = (o["x"] as? NSNumber)?.doubleValue,
+              let y = (o["y"] as? NSNumber)?.doubleValue else { return nil }
+        us = ms * 1000 + offUs
+        p = CGPoint(x: x, y: y)
+        r = CGFloat((o["r"] as? NSNumber)?.doubleValue ?? 0.004)
+        dCm = (o["dCm"] as? NSNumber)?.doubleValue ?? 0
+        verdict = o["verdict"] as? String ?? "close"
+        conf = o["conf"] as? String ?? "thấp"
+    }
+
+    var title: String { verdict == "in" ? "TRONG" : verdict == "out" ? "NGOÀI" : "SÁT VẠCH" }
+
+    /// Khoảng cách tới MÉP NGOÀI vạch (cm): âm = chạm / trong vạch.
+    var edgeCm: Double { dCm - 2.5 }
 }

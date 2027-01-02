@@ -137,7 +137,8 @@ struct ZoomFrame: View {
                         .background(RoundedRectangle(cornerRadius: 8).fill(Color.black.opacity(0.6)))
                 }
                 Spacer()
-                HStack {
+                HStack(alignment: .bottom) {
+                    if let b = m.bounce(at: r.cursor, frameUs: r.frameUs) { verdict(b) }
                     Spacer()
                     if zoom > 1.01 {
                         Button { v?.resetZoom() } label: { Text("⤢ Vừa màn hình").font(.system(size: 16, weight: .bold)).padding(.horizontal, 14).frame(height: 46) }
@@ -159,7 +160,27 @@ struct ZoomFrame: View {
             .padding(12)
         }
         .clipShape(RoundedRectangle(cornerRadius: 14))
-        .onAppear { v?.onZoom = { k in zoom = k } }
+        .onAppear {
+            v?.onZoom = { k in zoom = k }
+            m.updateBounceDot(r.cursor, frameUs: r.frameUs)
+        }
+        .onChange(of: r.cursor) { t in m.updateBounceDot(t, frameUs: r.frameUs) }
+        .onChange(of: m.phoneBounces.count) { _ in m.updateBounceDot(r.cursor, frameUs: r.frameUs) }
+    }
+
+    /// Gợi ý TRONG / NGOÀI / SÁT VẠCH lúc bóng nảy (camera vạch).
+    private func verdict(_ b: PadBounce) -> some View {
+        let c: Color = b.verdict == "in" ? Color(hex: 0x2ECC71) : b.verdict == "out" ? Theme.varRed : Theme.accent
+        let e = abs(b.edgeCm)
+        let how = b.edgeCm >= 0 ? String(format: "ngoài mép vạch ~%.1f cm", e) : String(format: "đè lên vạch ~%.1f cm", e)
+        return VStack(alignment: .leading, spacing: 2) {
+            Text("MÁY GỢI Ý: \(b.title)").font(.system(size: 22, weight: .heavy)).foregroundColor(c)
+            Text("\(how) · tin cậy \(b.conf)").font(.system(size: 14, weight: .semibold)).foregroundColor(.white)
+            Text("Trọng tài xem hình và quyết định").font(.system(size: 12)).foregroundColor(Theme.muted)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.7)))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(c, lineWidth: 2))
     }
 }
 
@@ -322,6 +343,19 @@ struct VarTimeline: View {
                 ctx.stroke(cl, with: .color(Theme.accent), lineWidth: 3)
             }
         }
+        // Camera vạch: các lần bóng nảy (xanh = trong, đỏ = ngoài, vàng = sát vạch)
+        for b in m.varBounces {
+            let xx = x(b.us)
+            guard xx >= -8 && xx <= w + 8 else { continue }
+            let c: Color = b.verdict == "in" ? Color(hex: 0x2ECC71) : b.verdict == "out" ? Theme.varRed : Theme.accent
+            var d = Path()
+            d.move(to: CGPoint(x: xx, y: baseY - 52)); d.addLine(to: CGPoint(x: xx + 7, y: baseY - 44))
+            d.addLine(to: CGPoint(x: xx, y: baseY - 36)); d.addLine(to: CGPoint(x: xx - 7, y: baseY - 44)); d.closeSubpath()
+            ctx.fill(d, with: .color(c))
+            var l = Path()
+            l.move(to: CGPoint(x: xx, y: baseY - 36)); l.addLine(to: CGPoint(x: xx, y: baseY))
+            ctx.stroke(l, with: .color(c.opacity(0.6)), lineWidth: 1.5)
+        }
         // Dấu đã đánh
         for mk in m.marks where mk >= r.startUs - 2_000_000 && mk <= r.endUs + 2_000_000 {
             let xx = x(mk)
@@ -356,6 +390,19 @@ struct VarColumn: View {
                     .accessibilityLabel("Gỡ lỗi VAR…")
             }
             sourceButton
+            if m.varLine != nil || !m.varBounces.isEmpty {
+                HStack(spacing: 8) {
+                    Button { m.jumpBounce(-1) } label: { Text("◀ Nảy").font(.system(size: 17, weight: .bold)) }
+                        .buttonStyle(BoxButton.control(48))
+                    Button { m.jumpBounce(1) } label: { Text("Nảy ▶").font(.system(size: 17, weight: .bold)) }
+                        .buttonStyle(BoxButton.control(48))
+                    Button { m.showLine.toggle() } label: { Text("📏").font(.system(size: 20)) }
+                        .buttonStyle(BoxButton(fill: m.showLine ? Theme.accentDark : Theme.surface2, radius: 12, height: 48, wide: false, pad: 10))
+                        .accessibilityLabel(m.showLine ? "Ẩn vạch" : "Hiện vạch")
+                }
+                Text(m.varBounces.isEmpty ? "Chưa thấy lần nảy nào gần vạch" : "\(m.varBounces.count) lần nảy gần vạch")
+                    .font(.system(size: 13)).foregroundColor(Theme.muted).frame(maxWidth: .infinity, alignment: .leading)
+            }
             Text("TỐC ĐỘ").font(.system(size: 14, weight: .bold)).foregroundColor(Theme.muted).frame(maxWidth: .infinity, alignment: .leading)
             HStack(alignment: .top, spacing: 8) {
                 VStack(spacing: 8) { ForEach([0.02, 0.05, 0.1, 0.25, 0.5], id: \.self) { speed($0) } }

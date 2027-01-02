@@ -218,6 +218,15 @@ final class FrameSink: @unchecked Sendable {
         let v = 1 - ((p.y - s.zoom.y) / (fit.height * s.zoom.scale) + 1) / 2
         return (0...1).contains(u) && (0...1).contains(v) ? CGPoint(x: u, y: v) : nil
     }
+    /// Ngược với [imagePoint]: điểm trên hình gốc (0…1) → điểm trên ô (−1…1, gốc giữa, y hướng lên).
+    func viewPoint(_ u: CGPoint) -> CGPoint {
+        let s = state.value
+        let sa: CGFloat = s.next.map { CGFloat(CVPixelBufferGetWidth($0)) / CGFloat(max(1, CVPixelBufferGetHeight($0))) } ?? 16.0 / 9
+        let da = s.size.width / max(1, s.size.height)
+        let fit = sa > da ? CGSize(width: 1, height: da / sa) : CGSize(width: sa / da, height: 1)
+        return CGPoint(x: (2 * u.x - 1) * fit.width * s.zoom.scale + s.zoom.x,
+                       y: (1 - 2 * u.y) * fit.height * s.zoom.scale + s.zoom.y)
+    }
     func zoom(_ f: (inout Renderer.Zoom) -> Void) {
         state.with { s in
             var z = s.zoom
@@ -270,6 +279,51 @@ final class VideoView: UIView {
     /// Mức phóng vừa đổi.
     var onZoom: ((CGFloat) -> Void)?
 
+    /// Camera vạch: vạch đã căn (2 điểm 0…1 trên hình gốc) vẽ đè lên hình, theo cả phóng to / dời hình.
+    var lineMarks: [CGPoint]? { didSet { drawMarks() } }
+    /// Điểm bóng chạm đất (0…1), bán kính (theo bề ngang hình) và màu — chỉ hiện đúng lúc nảy.
+    var bounceDot: (p: CGPoint, r: CGFloat, color: UIColor)? { didSet { drawMarks() } }
+    private let lineLayer = CAShapeLayer()
+    private let dotLayer = CAShapeLayer()
+
+    /// Điểm trên hình gốc (0…1) → điểm trên ô (UIKit).
+    private func screen(_ u: CGPoint) -> CGPoint {
+        let v = sink.viewPoint(u)
+        return CGPoint(x: (v.x + 1) / 2 * bounds.width, y: (1 - v.y) / 2 * bounds.height)
+    }
+
+    private func drawMarks() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        lineLayer.frame = bounds
+        dotLayer.frame = bounds
+        if let l = lineMarks, l.count == 2, hypot(l[1].x - l[0].x, l[1].y - l[0].y) > 0.001 {
+            // Kéo dài vạch ra hết khung hình
+            let a = l[0], d = CGPoint(x: l[1].x - l[0].x, y: l[1].y - l[0].y)
+            var ts = [CGFloat]()
+            if abs(d.x) > 1e-6 { ts += [(0 - a.x) / d.x, (1 - a.x) / d.x] }
+            if abs(d.y) > 1e-6 { ts += [(0 - a.y) / d.y, (1 - a.y) / d.y] }
+            let pts = ts.map { CGPoint(x: a.x + d.x * $0, y: a.y + d.y * $0) }.filter { $0.x >= -0.001 && $0.x <= 1.001 && $0.y >= -0.001 && $0.y <= 1.001 }
+            let p = UIBezierPath()
+            if let lo = pts.min(by: { ($0.x - a.x) * d.x + ($0.y - a.y) * d.y < ($1.x - a.x) * d.x + ($1.y - a.y) * d.y }),
+               let hi = pts.max(by: { ($0.x - a.x) * d.x + ($0.y - a.y) * d.y < ($1.x - a.x) * d.x + ($1.y - a.y) * d.y }) {
+                p.move(to: screen(lo)); p.addLine(to: screen(hi))
+            }
+            lineLayer.path = p.cgPath
+        } else {
+            lineLayer.path = nil
+        }
+        if let b = bounceDot {
+            let c = screen(b.p)
+            let r = max(6, b.r * bounds.width * sink.scale * 1.6)
+            dotLayer.path = UIBezierPath(ovalIn: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r)).cgPath
+            dotLayer.strokeColor = b.color.cgColor
+        } else {
+            dotLayer.path = nil
+        }
+        CATransaction.commit()
+    }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .black
@@ -285,6 +339,14 @@ final class VideoView: UIView {
         let pan = UIPanGestureRecognizer(target: self, action: #selector(panned(_:)))
         pan.maximumNumberOfTouches = 1
         for g in [tap, dbl, hold, pinch, pan] as [UIGestureRecognizer] { addGestureRecognizer(g) }
+        lineLayer.strokeColor = UIColor(red: 0.2, green: 0.9, blue: 1, alpha: 0.85).cgColor
+        lineLayer.fillColor = nil
+        lineLayer.lineWidth = 1.5
+        lineLayer.lineDashPattern = [10, 6]
+        dotLayer.fillColor = nil
+        dotLayer.lineWidth = 3
+        layer.addSublayer(lineLayer)
+        layer.addSublayer(dotLayer)
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -295,6 +357,7 @@ final class VideoView: UIView {
         sink.layer.frame = bounds
         CATransaction.commit()
         resized()
+        drawMarks()
     }
     override func didMoveToWindow() {
         super.didMoveToWindow()
@@ -312,6 +375,7 @@ final class VideoView: UIView {
     func resetZoom() {
         sink.zoom { $0 = Renderer.Zoom() }
         onZoom?(1)
+        drawMarks()
     }
     /// Phóng quanh giữa hình (nút − / +).
     func zoom(by k: CGFloat) { zoom(by: k, cx: 0, cy: 0) }
@@ -325,6 +389,7 @@ final class VideoView: UIView {
             z.scale = n
         }
         onZoom?(sink.scale)
+        drawMarks()
     }
     /// Điểm trên ô (UIKit, gốc trên trái) → −1…1, gốc giữa, y hướng lên.
     private func norm(_ p: CGPoint) -> CGPoint {
@@ -360,6 +425,7 @@ final class VideoView: UIView {
         let dx = d.x / max(1, bounds.width) * 2
         let dy = d.y / max(1, bounds.height) * 2
         sink.zoom { $0.x += dx; $0.y -= dy }
+        drawMarks()
         if g.state == .ended { onZoom?(sink.scale) }
     }
 

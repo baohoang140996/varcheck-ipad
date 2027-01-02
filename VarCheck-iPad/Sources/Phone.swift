@@ -16,13 +16,61 @@ final class PhoneControl: ObservableObject {
     /// Vừa bấm: bỏ qua trạng thái cũ từ lần hỏi đang chạy dở.
     private var quietUntil = Date.distantPast
     private var gen = 0
+    /// Căn vạch (camera vạch): 0 = không · 1 = chờ điểm gần · 2 = chờ điểm xa · 3 = chờ chạm phía trong sân.
+    @Published private(set) var calib = 0
+    private var calA = CGPoint.zero
+    private var calB = CGPoint.zero
 
     init(_ m: PadModel, _ i: Int) { model = m; index = i }
+
+    func doubles(_ k: String) -> [Double] { (s[k] as? [NSNumber])?.map { $0.doubleValue } ?? (s[k] as? [Double]) ?? [] }
+    var hasLine: Bool { doubles("linePts").count == 4 && Int(num("lineIn")) != 0 }
+
+    func startCalib() {
+        calib = 1
+        view.lineMarks = nil
+    }
+    func cancelCalib() {
+        calib = 0
+        showLine()
+    }
+    func clearLine() {
+        calib = 0
+        set(["linePts": [Double]()])
+        s["lineIn"] = 0
+        view.lineMarks = nil
+    }
+    private func tapCalib(_ p: CGPoint) {
+        switch calib {
+        case 1:
+            calA = p
+            calib = 2
+        case 2:
+            guard hypot(p.x - calA.x, p.y - calA.y) > 0.03 else { return }
+            calB = p
+            calib = 3
+            view.lineMarks = [calA, calB]
+        default:
+            // Dấu tích chéo (B−A)×(Q−A) của điểm trong sân — iPhone dùng cùng công thức
+            let cross = (calB.x - calA.x) * (p.y - calA.y) - (calB.y - calA.y) * (p.x - calA.x)
+            guard abs(cross) > 0.0005 else { return }
+            calib = 0
+            set(["linePts": [Double(calA.x), Double(calA.y), Double(calB.x), Double(calB.y)], "lineIn": cross > 0 ? 1 : -1])
+            model?.say("Đã căn vạch cho \(model?.camName(index) ?? "camera") — iPhone bắt đầu dò bóng nảy")
+        }
+    }
+    /// Vẽ vạch iPhone đang dùng lên hình.
+    private func showLine() {
+        guard calib == 0 else { return }
+        let p = doubles("linePts")
+        view.lineMarks = p.count == 4 ? [CGPoint(x: p[0], y: p[1]), CGPoint(x: p[2], y: p[3])] : nil
+    }
 
     func open() {
         model?.engine.preview(index, view.sink)
         view.onTap = { [weak self] p, hold in
             guard let self else { return }
+            if self.calib > 0 { self.tapCalib(p); return }
             self.act(hold ? "focusLock" : "focus", ["x": Double(p.x), "y": Double(p.y)])
         }
         refresh()
@@ -82,6 +130,7 @@ final class PhoneControl: ObservableObject {
                 self.problem = ""
                 if g == self.gen, j["zoom"] != nil || j["lens"] != nil { // câu trả lời đầy đủ và mới nhất
                     self.s = j
+                    self.showLine()
                     if self.zoomSend == nil || Date() > self.quietUntil { self.zoom = max(1, self.num("zoom")) }
                 }
             }
@@ -132,8 +181,16 @@ struct PhonePanel: View {
                                     .padding(.horizontal, 10).padding(.vertical, 3).background(Theme.accent, in: RoundedRectangle(cornerRadius: 6)).padding(.top, 10)
                             }
                         }
+                        .overlay(alignment: .center) {
+                            if c.calib > 0 {
+                                Text(c.calib == 1 ? "① Chạm 1 điểm trên vạch, GẦN máy" : c.calib == 2 ? "② Chạm 1 điểm trên vạch, XA máy" : "③ Chạm vào phía TRONG sân")
+                                    .font(.system(size: 20, weight: .heavy)).foregroundColor(Theme.onAccent)
+                                    .padding(.horizontal, 16).padding(.vertical, 8).background(Theme.accent, in: RoundedRectangle(cornerRadius: 10))
+                                    .allowsHitTesting(false)
+                            }
+                        }
                         .overlay(alignment: .bottom) {
-                            Text("Chạm: lấy nét  ·  Giữ: khoá nét & sáng").font(.system(size: 12)).foregroundColor(.white)
+                            Text(c.calib > 0 ? "Phóng to (2 ngón) để chạm đúng giữa vạch" : "Chạm: lấy nét  ·  Giữ: khoá nét & sáng").font(.system(size: 12)).foregroundColor(.white)
                                 .padding(.horizontal, 10).padding(.vertical, 4).background(Theme.bg.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
                                 .padding(.bottom, 8).allowsHitTesting(false)
                         }
@@ -215,6 +272,7 @@ struct PhonePanel: View {
     /// Cột phải: ánh sáng, độ phân giải, khung/giây, Mbps, tiếng — thấy hết, không phải kéo.
     private var right: some View {
         VStack(alignment: .leading, spacing: 8) {
+            lineSection
             caption("ÁNH SÁNG SÂN")
             group([("smart", "Thông minh"), ("mains50", "Đèn sân"), ("outdoor", "Ngoài trời"), ("auto", "Tự động")]
                 + (c.has("shutterSteps") ? [("manual", "Chỉnh tay")] : []), c.str("lighting")) { c.set(["lighting": $0]) }
@@ -245,6 +303,35 @@ struct PhonePanel: View {
                   !c.flag("audio") ? "off" : c.has("micMode") ? c.str("micMode") : "court") {
                 c.set($0 == "off" ? ["audio": false] : ["audio": true, "micMode": $0])
             }
+        }
+    }
+
+    /// Camera vạch: chỉ ghi hình gốc để check trong/ngoài, gửi iPad hình nhỏ; căn vạch để iPhone dò bóng nảy.
+    @ViewBuilder private var lineSection: some View {
+        caption("📏 CAMERA VẠCH (CHECK TRONG / NGOÀI)")
+        if c.has("lineSupported") {
+            group([("off", "Camera thường"), ("on", "Camera vạch")], c.flag("lineMode") ? "on" : "off") { c.set(["lineMode": $0 == "on"]) }
+            if c.flag("lineMode") {
+                note("iPhone ghi hình gốc theo độ phân giải / khung / Mbps bên dưới, chỉ gửi iPad hình nhỏ 960×540. Nên chọn 1080p 120 (ban ngày) hoặc 1080p 60, 20–30 Mbps. Camera vạch không dùng để lên sóng.")
+                let t = c.num("tilt")
+                if c.has("tilt"), t < 900 {
+                    Text(abs(t) < 0.8 ? "Máy cân ✓" : String(format: "Máy nghiêng %.1f° — chỉnh chân máy cho cân", abs(t)))
+                        .font(.system(size: 13, weight: .bold)).foregroundColor(abs(t) < 0.8 ? Color(hex: 0x2ECC71) : Theme.warn)
+                }
+                HStack(spacing: 6) {
+                    if c.calib > 0 {
+                        Button("Huỷ căn vạch") { c.cancelCalib() }.buttonStyle(BoxButton.segment(true, height: 34))
+                    } else {
+                        Button(c.hasLine ? "Căn lại vạch" : "Căn vạch") { c.startCalib() }.buttonStyle(BoxButton.segment(false, height: 34))
+                        if c.hasLine { Button("Xoá vạch") { c.clearLine() }.buttonStyle(BoxButton.segment(false, height: 34)) }
+                    }
+                }
+                .font(.system(size: 13, weight: .medium))
+                note(c.hasLine ? (c.flag("lineDetect") ? "Đã căn vạch ✓ · iPhone đang dò bóng nảy (thử nghiệm)." : "Đã căn vạch ✓")
+                     : "Chưa căn vạch: bấm Căn vạch rồi chạm lên hình bên trái theo hướng dẫn.")
+            }
+        } else {
+            note("Cần VAR Cam 1.15 trở lên trên iPhone này.")
         }
     }
 
